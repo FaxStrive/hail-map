@@ -1,0 +1,246 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+<title>Hail Map</title>
+<link rel="stylesheet" href="https://unpkg.com/leaflet@1.9.4/dist/leaflet.css">
+<style>
+:root{--bg:#f7f6f3;--panel:#ffffff;--ink:#18191c;--muted:#666a72;--line:#e4e2dd;--chip:#f0efea;--on:#18191c;--on-ink:#fff;--accent:#1463ff}
+@media (prefers-color-scheme: dark){:root:not([data-theme="light"]){--bg:#121316;--panel:#1b1c20;--ink:#ececee;--muted:#9a9ca3;--line:#2c2e34;--chip:#25272d;--on:#ececee;--on-ink:#121316;--accent:#6ea0ff}}
+:root[data-theme="dark"]{--bg:#121316;--panel:#1b1c20;--ink:#ececee;--muted:#9a9ca3;--line:#2c2e34;--chip:#25272d;--on:#ececee;--on-ink:#121316;--accent:#6ea0ff}
+*{box-sizing:border-box}
+html,body{margin:0;height:100%}
+body{background:var(--bg);color:var(--ink);font:15px/1.45 system-ui,-apple-system,"Segoe UI",Roboto,sans-serif;display:flex;height:100vh}
+#side{width:370px;flex:none;background:var(--panel);border-right:1px solid var(--line);overflow-y:auto;padding:20px 18px 24px}
+#mapwrap{flex:1;min-width:0;position:relative}
+#map{position:absolute;inset:0}
+h1{font-size:22px;margin:0}
+.sub{color:var(--muted);margin:2px 0 16px;font-size:13.5px}
+.search{display:flex;gap:6px;margin-bottom:12px}
+.search input{flex:1;min-width:0;font:inherit;padding:10px 12px;border:1px solid var(--line);border-radius:10px;background:var(--bg);color:var(--ink)}
+.search button,.chip{font:inherit;font-size:13.5px;border:1px solid var(--line);background:var(--chip);color:var(--ink);border-radius:10px;padding:9px 14px;cursor:pointer}
+.chip{border-radius:999px;padding:5px 12px}
+.chip[aria-pressed="true"]{background:var(--on);color:var(--on-ink);border-color:var(--on)}
+.row{display:flex;flex-wrap:wrap;gap:6px}
+h3{font-size:12px;color:var(--muted);margin:18px 0 8px;font-weight:600;letter-spacing:.03em}
+.card{border:1px solid var(--line);border-radius:12px;padding:13px 14px;margin-bottom:6px;background:var(--bg)}
+.card h2{font-size:15px;margin:0 0 6px}
+.card p{margin:0 0 4px}
+.card ul{margin:6px 0 0;padding-left:0;list-style:none}
+.card li{margin:5px 0;display:flex;gap:8px;align-items:baseline}
+.card a{color:var(--accent);font-weight:600;text-decoration:none}
+.muted{color:var(--muted);font-size:12.5px}
+.key{display:grid;gap:7px}
+.key div{display:flex;align-items:center;gap:10px}
+.sw{width:22px;height:14px;border-radius:4px;flex:none}
+.storms{list-style:none;margin:0;padding:0}
+.storms li{display:grid;grid-template-columns:14px 1fr auto;gap:10px;align-items:center;padding:8px 6px;border-top:1px solid var(--line);cursor:pointer;border-radius:8px}
+.storms li:first-child{border-top:0}
+.storms li:hover,.storms li.on{background:var(--chip)}
+.storms b{display:block;font-size:14px}
+.dot{width:12px;height:12px;border-radius:50%;flex:none;display:inline-block}
+.foot{color:var(--muted);font-size:11.5px;margin-top:16px}
+.hint{position:absolute;left:50%;bottom:22px;transform:translateX(-50%);z-index:500;background:rgba(24,25,28,.85);color:#fff;font-size:13px;padding:7px 14px;border-radius:999px;pointer-events:none;white-space:nowrap}
+.mapbtn{position:absolute;right:12px;top:12px;z-index:500;font:inherit;font-size:13px;background:#fff;color:#18191c;border:1px solid #cfcfcf;border-radius:8px;padding:7px 12px;cursor:pointer;box-shadow:0 1px 4px rgba(0,0,0,.15)}
+.base-gray{filter:grayscale(1) contrast(.85) brightness(1.05)}
+.leaflet-container{font:inherit;background:#e9e9e9}
+@media (max-width:760px){
+  body{flex-direction:column-reverse}
+  #side{width:100%;height:48vh;border-right:0;border-top:1px solid var(--line);padding:14px max(16px,env(safe-area-inset-right)) 20px max(16px,env(safe-area-inset-left))}
+  #mapwrap{height:52vh;flex:none}
+  .hint{font-size:12px;bottom:12px;white-space:normal;width:86%;text-align:center}
+}
+</style>
+</head>
+<body>
+<aside id="side">
+  <h1>Hail Map</h1>
+  <p class="sub" id="sub">Where hail hit</p>
+
+  <form class="search" id="search">
+    <input id="addr" placeholder="Type an address" autocomplete="off">
+    <button>Check</button>
+  </form>
+  <div id="result"></div>
+
+  <h3>Time</h3>
+  <div class="row" id="periods"></div>
+
+  <h3>Hail size</h3>
+  <div class="key" id="key"></div>
+
+  <h3 id="stormsTitle">Biggest storms</h3>
+  <ul class="storms" id="storms"></ul>
+
+  <p class="foot">Source: NOAA weather radar (MRMS hail size estimate) and NOAA storm reports. Radar estimates the largest hailstone in each square kilometer. Radar glitches and specks are removed. A storm day runs 7am to 7am Eastern. Updated every morning with the day before.</p>
+</aside>
+<div id="mapwrap">
+  <div id="map"></div>
+  <button class="mapbtn" id="sat">Satellite</button>
+  <div class="hint" id="hint">Each county shows its biggest hail. Zoom in to see the storm paths.</div>
+</div>
+
+<script src="https://unpkg.com/leaflet@1.9.4/dist/leaflet.js"></script>
+<script src="https://unpkg.com/topojson-client@3.1.0/dist/topojson-client.min.js"></script>
+<script>
+(async function(){
+const SIZES=[
+  {min:0,  c:'#ffd23f',t:'Under 1 in',w:'small hail, usually no roof damage'},
+  {min:100,c:'#ff8c1a',t:'1 to 1.5 in',w:'roof damage likely'},
+  {min:150,c:'#e5383b',t:'1.5 to 2 in',w:'severe'},
+  {min:200,c:'#7b2cbf',t:'2 in and up',w:'extreme'}];
+const BAND_TO_SIZE=[0,1,1,2,2,3,3,3];       // 8 outline bands from the data -> 4 colors
+const BAND_TXT=['0.75 to 1 in','1 to 1.25 in','1.25 to 1.5 in','1.5 to 1.75 in','1.75 to 2 in','2 to 2.5 in','2.5 to 3 in','3 in or larger'];
+const SWITCH_ZOOM=8;
+const MONTHS=['Jan','Feb','Mar','Apr','May','Jun','Jul','Aug','Sep','Oct','Nov','Dec'];
+const get=u=>fetch(u,{cache:'no-store'}).then(r=>r.json());
+const [idx,cty,topo]=await Promise.all([get('data/index.json'),get('data/counties.json'),get('data/counties-10m.json')]);
+const days=idx.days, reps=idx.reports;
+const fmt=d=>MONTHS[+d.slice(4,6)-1]+' '+(+d.slice(6,8));
+const inch=h=>(h/100).toFixed(2).replace(/\.?0+$/,'')+' in';
+const sizeOf=h=>{let s=0;SIZES.forEach((S,i)=>{if(h>=S.min)s=i});return s};
+const first=days[0].d,lastD=days[days.length-1].d,nMonths=idx.periods.filter(p=>p.id!=='all').length,allTxt=`All ${nMonths} months`;
+const upd=idx.updated?new Date(idx.updated):null;
+document.getElementById('sub').textContent=`Where hail hit, ${fmt(first)}, ${first.slice(0,4)} to ${fmt(lastD)}, ${lastD.slice(0,4)}`+(upd?`. Updated ${MONTHS[upd.getMonth()]} ${upd.getDate()}.`:'');
+document.getElementById('key').innerHTML=SIZES.map(S=>`<div><i class="sw" style="background:${S.c}"></i><span><b>${S.t}</b> <span class="muted">${S.w}</span></span></div>`).join('');
+
+// biggest hail per day, from the county numbers (ignores single-pixel radar spikes)
+const dayMax=days.map(()=>0);
+for(const hits of Object.values(cty.hits)) for(const [k,h] of hits) dayMax[k]=Math.max(dayMax[k],h);
+
+// map
+const map=L.map('map',{preferCanvas:true,minZoom:3,zoomSnap:.5}).fitBounds([[25,-124],[49,-67]]);
+const streets=L.tileLayer('https://tile.openstreetmap.org/{z}/{x}/{y}.png',{maxZoom:19,className:'base-gray',attribution:'&copy; OpenStreetMap contributors'}).addTo(map);
+const sat=L.tileLayer('https://server.arcgisonline.com/ArcGIS/rest/services/World_Imagery/MapServer/tile/{z}/{y}/{x}',{maxZoom:19,attribution:'Imagery &copy; Esri'});
+const satLabels=L.layerGroup([
+  L.tileLayer('https://server.arcgisonline.com/ArcGIS/rest/services/Reference/World_Transportation/MapServer/tile/{z}/{y}/{x}',{maxZoom:19,pane:'shadowPane'}),
+  L.tileLayer('https://server.arcgisonline.com/ArcGIS/rest/services/Reference/World_Boundaries_and_Places/MapServer/tile/{z}/{y}/{x}',{maxZoom:19,pane:'shadowPane'})]);
+map.createPane('counties').style.zIndex=405; map.createPane('hail').style.zIndex=410;
+const cRend=L.canvas({pane:'counties'}), hRend=L.canvas({pane:'hail',padding:.3});
+
+let view={kind:'p',id:'all'}, pin=null;
+const swaths=L.layerGroup(), repLayer=L.layerGroup().addTo(map);
+const cache={}; const load=(kind,id)=>cache[kind+id]??=get(`data/${kind}/${id}.json`);
+const inView=k=>view.kind==='d'?days[k].d===view.id:(view.id==='all'||days[k].d.startsWith(view.id));
+function countyValue(fips){let m=0;for(const [k,h] of cty.hits[fips]||[]) if(inView(k)) m=Math.max(m,h);return m}
+
+// counties
+const counties=L.geoJSON(topojson.feature(topo,topo.objects.counties),{renderer:cRend,style:countyStyle,onEachFeature:(f,l)=>l.on('click',e=>{
+  if(map.getZoom()>=SWITCH_ZOOM) return; L.DomEvent.stopPropagation(e); countyCard(f.id);})}).addTo(map);
+function countyStyle(f){
+  const v=countyValue(f.id), low=map.getZoom()<SWITCH_ZOOM;
+  return {fillColor:v?SIZES[sizeOf(v)].c:'#000',fillOpacity:low&&v?.78:0,color:low?'#ffffff':'#9a9a9a',weight:low?.4:.6,opacity:low?.7:.5};
+}
+let swathToken=0;
+async function drawSwaths(){
+  const t=++swathToken; swaths.clearLayers(); if(map.getZoom()<SWITCH_ZOOM) return;
+  const data=await load(view.kind,view.id); if(t!==swathToken) return;
+  for(const src of ['radar','conf']) for(const [b,rings] of Object.entries(data[src]||{})){
+    const c=SIZES[BAND_TO_SIZE[+b]].c;
+    L.polygon(rings.map(r=>r.map(([x,y])=>[y,x])),{renderer:hRend,fillRule:'evenodd',fillColor:c,fillOpacity:.62,color:c,weight:.6,opacity:.9,interactive:false}).addTo(swaths);
+  }
+}
+function drawReps(){
+  repLayer.clearLayers(); if(map.getZoom()<9) return;
+  for(const [lat,lon,sz,k,loc] of reps){ if(!inView(k)) continue;
+    L.circleMarker([lat,lon],{renderer:hRend,radius:4,weight:1.5,color:'#111',fillColor:'#fff',fillOpacity:1})
+      .bindTooltip(`Storm report: ${inch(sz)} hail, ${fmt(days[k].d)}<br>${loc}`).addTo(repLayer);
+  }
+}
+function refresh(){
+  const low=map.getZoom()<SWITCH_ZOOM;
+  counties.setStyle(countyStyle);
+  if(low) map.removeLayer(swaths); else swaths.addTo(map);
+  drawSwaths(); drawReps();
+  document.getElementById('hint').style.display=low?'':'none';
+}
+let lastLow=null;
+map.on('zoomend',()=>{const low=map.getZoom()<SWITCH_ZOOM; if(low!==lastLow){lastLow=low;refresh()} else drawReps()});
+
+// time chips
+const perEl=document.getElementById('periods');
+idx.periods.filter(p=>p.id==='all'||p.n>1).forEach(p=>{const b=document.createElement('button');b.className='chip';b.dataset.id=p.id;
+  b.textContent=p.id==='all'?allTxt:MONTHS[+p.id.slice(4,6)-1];
+  b.onclick=()=>{view={kind:'p',id:p.id};sync();refresh();listStorms();};perEl.appendChild(b)});
+function sync(){[...perEl.children].forEach(c=>c.setAttribute('aria-pressed',view.kind==='p'&&c.dataset.id===view.id))}
+
+// storm list
+function listStorms(){
+  const pid=view.kind==='p'?view.id:'all';
+  const pool=days.map((x,k)=>({...x,k})).filter(x=>x.all1>0&&(pid==='all'||x.d.startsWith(pid))).sort((a,b)=>b.all1-a.all1).slice(0,12);
+  document.getElementById('stormsTitle').textContent='Biggest storms'+(pid==='all'?'':' in '+MONTHS[+pid.slice(4,6)-1]);
+  document.getElementById('storms').innerHTML=pool.map(x=>`<li data-d="${x.d}" class="${view.kind==='d'&&view.id===x.d?'on':''}">
+    <i class="dot" style="background:${SIZES[sizeOf(dayMax[x.k])].c}"></i>
+    <span><b>${fmt(x.d)}</b><span class="muted">${x.place}</span></span><span class="muted">up to ${inch(dayMax[x.k])}</span></li>`).join('')
+    ||'<li class="muted">No roof-damaging hail in this period.</li>';
+  document.querySelectorAll('#storms li[data-d]').forEach(li=>li.onclick=()=>showDay(li.dataset.d));
+}
+function showDay(d){
+  view={kind:'d',id:d};sync();listStorms();
+  const k=days.findIndex(y=>y.d===d), x=days[k];
+  if(x?.bbox){const [s,w,n,e]=x.bbox;map.flyToBounds([[s,w],[n,e]],{padding:[40,40],duration:.7,maxZoom:9})}
+  refresh();
+  setResult(`<div class="card"><h2>Storm of ${fmt(d)}</h2><p>Biggest hail around ${x.place}, up to ${inch(dayMax[k])}.</p>
+    <p class="muted">Showing this day only. Zoom in to see the storm paths street by street. <a href="#" id="back">Back to all months</a></p></div>`);
+  document.getElementById('back').onclick=e=>{e.preventDefault();perEl.firstChild.click();setResult('')};
+}
+
+// county card (zoomed out)
+function countyCard(fips){
+  const hits=(cty.hits[fips]||[]).filter(([k])=>inView(k)).sort((a,b)=>a[0]-b[0]);
+  const name=cty.names[fips]||'This county';
+  const big=hits.filter(([,h])=>h>=100);
+  let html=`<div class="card"><h2>${name}</h2>`;
+  if(!hits.length) html+=`<p>No hail 0.75 in or larger in this period.</p>`;
+  else{
+    html+=`<p><b>${big.length} day${big.length===1?'':'s'}</b> with roof-damaging hail (1 in or larger)${hits.length>big.length?`, plus ${hits.length-big.length} with smaller hail`:''}.</p><ul>`+
+      hits.map(([k,h])=>`<li><i class="dot" style="background:${SIZES[sizeOf(h)].c}"></i><a href="#" data-d="${days[k].d}">${fmt(days[k].d)}</a><span>up to ${inch(h)}</span></li>`).join('')+'</ul>';
+  }
+  html+=`<p class="muted" style="margin-top:8px">Type an address, or zoom in and click a street, to check one house.</p></div>`;
+  setResult(html);
+}
+function setResult(html){const el=document.getElementById('result');el.innerHTML=html;
+  el.querySelectorAll('a[data-d]').forEach(a=>a.onclick=e=>{e.preventDefault();showDay(a.dataset.d)});}
+
+// one spot (zoomed in or address)
+function inRings(rings,lon,lat){let inside=false;for(const r of rings){for(let i=0,j=r.length-1;i<r.length;j=i++){const [xi,yi]=r[i],[xj,yj]=r[j];
+  if((yi>lat)!==(yj>lat)&&lon<(xj-xi)*(lat-yi)/(yj-yi)+xi) inside=!inside}}return inside}
+function bandAt(data,lon,lat){let best=-1;for(const [b,rings] of Object.entries(data||{})){if(+b>best&&inRings(rings,lon,lat))best=+b}return best}
+async function spotCard(lat,lon,title){
+  setResult('<div class="card muted">Checking every storm day at this spot</div>');
+  const hits=[];
+  for(const x of days){
+    if(!(x.all1>0||x.maxR>0||x.maxC>0)) continue;
+    const data=await load('d',x.d); const c=bandAt(data.conf,lon,lat), r=bandAt(data.radar,lon,lat);
+    if(c>=0||r>=0) hits.push({d:x.d,b:Math.max(c,r),conf:c>=0});
+  }
+  const mi=(a,b)=>Math.hypot((a-lat)*69,(b-lon)*69*Math.cos(lat*Math.PI/180));
+  const near=reps.filter(r=>mi(r[0],r[1])<=10).sort((a,b)=>a[3]-b[3]);
+  let html=`<div class="card"><h2>${title}</h2>`;
+  html+=hits.length?`<p><b>Hail hit here on ${hits.length} day${hits.length>1?'s':''}:</b></p><ul>${hits.map(h=>`<li><i class="dot" style="background:${SIZES[BAND_TO_SIZE[h.b]].c}"></i><a href="#" data-d="${h.d}">${fmt(h.d)}</a><span>${BAND_TXT[h.b]}${h.conf?', confirmed by storm reports':''}</span></li>`).join('')}</ul>`
+    :`<p>No hail 0.75 in or larger here since ${fmt(days[0].d)}.</p>`;
+  if(near.length) html+=`<p class="muted" style="margin-top:8px">Storm reports within 10 miles: ${near.map(r=>`${fmt(days[r[3]].d)}, ${inch(r[2])} at ${r[4]}`).join('; ')}</p>`;
+  setResult(html+'</div>');
+  if(pin) pin.remove(); pin=L.marker([lat,lon]).addTo(map);
+}
+map.on('click',e=>{ if(map.getZoom()>=SWITCH_ZOOM) spotCard(e.latlng.lat,e.latlng.lng,'This spot'); });
+document.getElementById('search').onsubmit=async e=>{
+  e.preventDefault(); const q=document.getElementById('addr').value.trim(); if(!q) return;
+  setResult('<div class="card muted">Finding the address</div>');
+  try{
+    const r=await fetch('https://nominatim.openstreetmap.org/search?format=json&countrycodes=us&limit=1&q='+encodeURIComponent(q)).then(r=>r.json());
+    if(!r.length){setResult('<div class="card">Address not found. Add the city and state.</div>');return}
+    const lat=+r[0].lat, lon=+r[0].lon; map.setView([lat,lon],12);
+    await spotCard(lat,lon,r[0].display_name.split(',').slice(0,3).join(','));
+  }catch(err){setResult('<div class="card">Address lookup failed. Zoom in and click the house instead.</div>')}
+};
+const satBtn=document.getElementById('sat'); let isSat=false;
+satBtn.onclick=()=>{isSat=!isSat;satBtn.textContent=isSat?'Street map':'Satellite';
+  if(isSat){map.removeLayer(streets);sat.addTo(map);satLabels.addTo(map)}else{map.removeLayer(sat);map.removeLayer(satLabels);streets.addTo(map)}};
+
+sync();listStorms();lastLow=map.getZoom()<SWITCH_ZOOM;refresh();
+})();
+</script>
+</body>
+</html>
