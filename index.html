@@ -100,7 +100,7 @@ const days=idx.days, reps=idx.reports;
 const fmt=d=>MONTHS[+d.slice(4,6)-1]+' '+(+d.slice(6,8));
 const inch=h=>(h/100).toFixed(2).replace(/\.?0+$/,'')+' in';
 const sizeOf=h=>{let s=0;SIZES.forEach((S,i)=>{if(h>=S.min)s=i});return s};
-const first=days[0].d,lastD=days[days.length-1].d,nMonths=idx.periods.filter(p=>p.id!=='all').length,allTxt=`All ${nMonths} months`;
+const first=days[0].d,lastD=days[days.length-1].d,allTxt=`All since ${fmt(first)}`;
 const upd=idx.updated?new Date(idx.updated):null;
 document.getElementById('sub').textContent=`Where hail hit, ${fmt(first)}, ${first.slice(0,4)} to ${fmt(lastD)}, ${lastD.slice(0,4)}`+(upd?`. Updated ${MONTHS[upd.getMonth()]} ${upd.getDate()}.`:'');
 document.getElementById('key').innerHTML=SIZES.map(S=>`<div><i class="sw" style="background:${S.c}"></i><span><b>${S.t}</b> <span class="muted">${S.w}</span></span></div>`).join('');
@@ -121,7 +121,7 @@ const cRend=L.canvas({pane:'counties'}), hRend=L.canvas({pane:'hail',padding:.3}
 
 let view={kind:'p',id:'all'}, pin=null;
 const swaths=L.layerGroup(), repLayer=L.layerGroup().addTo(map);
-const cache={}; const load=(kind,id)=>cache[kind+id]??=get(`data/${kind}/${id}.json`);
+const cache={}; const load=(kind,id)=>cache[kind+id]??=get(`data/${kind}/${id}.json`).catch(()=>get(`data/${kind}/${id}.json`)).catch(e=>{delete cache[kind+id];throw e});
 const inView=k=>view.kind==='d'?days[k].d===view.id:(view.id==='all'||days[k].d.startsWith(view.id));
 function countyValue(fips){let m=0;for(const [k,h] of cty.hits[fips]||[]) if(inView(k)) m=Math.max(m,h);return m}
 
@@ -209,12 +209,12 @@ function inRings(rings,lon,lat){let inside=false;for(const r of rings){for(let i
 function bandAt(data,lon,lat){let best=-1;for(const [b,rings] of Object.entries(data||{})){if(+b>best&&inRings(rings,lon,lat))best=+b}return best}
 async function spotCard(lat,lon,title){
   setResult('<div class="card muted">Checking every storm day at this spot</div>');
-  const hits=[];
-  for(const x of days){
-    if(!(x.all1>0||x.maxR>0||x.maxC>0)) continue;
-    const data=await load('d',x.d); const c=bandAt(data.conf,lon,lat), r=bandAt(data.radar,lon,lat);
-    if(c>=0||r>=0) hits.push({d:x.d,b:Math.max(c,r),conf:c>=0});
-  }
+  const hits=[], stormDays=days.filter(x=>x.all1>0||x.maxR>0||x.maxC>0);
+  let datas;
+  try{ datas=await Promise.all(stormDays.map(x=>load('d',x.d))); }
+  catch(err){ setResult('<div class="card">Could not load the hail data. Check your connection and try again.</div>'); return; }
+  stormDays.forEach((x,i)=>{ const c=bandAt(datas[i].conf,lon,lat), r=bandAt(datas[i].radar,lon,lat);
+    if(c>=0||r>=0) hits.push({d:x.d,b:Math.max(c,r),conf:c>=0}); });
   const mi=(a,b)=>Math.hypot((a-lat)*69,(b-lon)*69*Math.cos(lat*Math.PI/180));
   const near=reps.filter(r=>mi(r[0],r[1])<=10).sort((a,b)=>a[3]-b[3]);
   let html=`<div class="card"><h2>${title}</h2>`;
@@ -228,12 +228,12 @@ map.on('click',e=>{ if(map.getZoom()>=SWITCH_ZOOM) spotCard(e.latlng.lat,e.latln
 document.getElementById('search').onsubmit=async e=>{
   e.preventDefault(); const q=document.getElementById('addr').value.trim(); if(!q) return;
   setResult('<div class="card muted">Finding the address</div>');
-  try{
-    const r=await fetch('https://nominatim.openstreetmap.org/search?format=json&countrycodes=us&limit=1&q='+encodeURIComponent(q)).then(r=>r.json());
-    if(!r.length){setResult('<div class="card">Address not found. Add the city and state.</div>');return}
-    const lat=+r[0].lat, lon=+r[0].lon; map.setView([lat,lon],12);
-    await spotCard(lat,lon,r[0].display_name.split(',').slice(0,3).join(','));
-  }catch(err){setResult('<div class="card">Address lookup failed. Zoom in and click the house instead.</div>')}
+  let r;
+  try{ r=await fetch('https://nominatim.openstreetmap.org/search?format=json&countrycodes=us&limit=1&q='+encodeURIComponent(q)).then(r=>r.json()); }
+  catch(err){ setResult('<div class="card">The address service did not answer. Try again, or zoom in and click the house.</div>'); return; }
+  if(!r.length){setResult('<div class="card">Address not found. Add the city and state.</div>');return}
+  const lat=+r[0].lat, lon=+r[0].lon; map.setView([lat,lon],12);
+  await spotCard(lat,lon,r[0].display_name.split(',').slice(0,3).join(','));
 };
 const satBtn=document.getElementById('sat'); let isSat=false;
 satBtn.onclick=()=>{isSat=!isSat;satBtn.textContent=isSat?'Street map':'Satellite';
