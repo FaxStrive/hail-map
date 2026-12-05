@@ -14,6 +14,7 @@ git pull -q --ff-only origin main || echo "WARN: git pull failed, running the lo
 PY="$ROOT/.venv/bin/python"
 "$PY" -I hailmap.py fetch || { echo "FAIL fetch"; exit 1; }
 BUILD_LOCK_WAIT=14400 "$HOME/agent-stack/bin/build-lock" "$PY" -I "$ROOT/hailmap.py" build || { echo "FAIL build"; exit 1; }
+"$PY" -I hailmap.py alerts || echo "WARN alerts failed"   # log-only: writes work/alerts/, sends nothing
 
 # publish: a gh-pages clone kept in work/publish gets the new site and one commit per day
 PUB="$ROOT/work/publish"

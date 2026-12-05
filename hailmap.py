@@ -2,7 +2,8 @@
 """Hail map pipeline.
 
   hailmap.py fetch   download NOAA MRMS hail size (MESH) and SPC hail reports up to the latest posted day
-  hailmap.py build   clean the radar hail, draw the storm paths, score every county, write site/data
+  hailmap.py build   clean the radar hail, draw the storm paths, score every county and ZIP code, write site/data
+  hailmap.py alerts [--day YYYYMMDD]   write storm alerts for the areas in work/alerts.json (--day: dry run for one day)
 
 Work files live in $HAILMAP_ROOT/work (default: next to this script); the page and its data in site/.
 Runs are incremental: new days, the last few days (late storm reports) and the periods they touch are
@@ -31,6 +32,9 @@ LEVELS = [19.05, 25.4, 31.75, 38.1, 44.45, 50.8, 63.5, 76.2, 1e4]
 MESH_URL = 'https://noaa-mrms-pds.s3.amazonaws.com/CONUS/MESH_Max_1440min_00.50/{n}/MRMS_MESH_Max_1440min_00.50_{n}-120000.grib2.gz'
 SPC_URL = 'https://www.spc.noaa.gov/climo/reports/{y}_rpts_hail.csv'
 SPC_HEADER = 'Time,Size,Location,County,State,Lat,Lon,Comments\n'
+ZCTA_URL = 'https://www2.census.gov/geo/tiger/GENZ2020/shp/cb_2020_us_zcta520_500k.zip'   # Census ZIP code areas
+SITE_URL = 'https://faxstrive.github.io/hail-map/'
+MONTHS = ['Jan','Feb','Mar','Apr','May','Jun','Jul','Aug','Sep','Oct','Nov','Dec']
 ABBR = {'Alabama':'AL','Arizona':'AZ','Arkansas':'AR','California':'CA','Colorado':'CO','Connecticut':'CT','Delaware':'DE','District of Columbia':'DC','Florida':'FL','Georgia':'GA','Idaho':'ID','Illinois':'IL','Indiana':'IN','Iowa':'IA','Kansas':'KS','Kentucky':'KY','Louisiana':'LA','Maine':'ME','Maryland':'MD','Massachusetts':'MA','Michigan':'MI','Minnesota':'MN','Mississippi':'MS','Missouri':'MO','Montana':'MT','Nebraska':'NE','Nevada':'NV','New Hampshire':'NH','New Jersey':'NJ','New Mexico':'NM','New York':'NY','North Carolina':'NC','North Dakota':'ND','Ohio':'OH','Oklahoma':'OK','Oregon':'OR','Pennsylvania':'PA','Rhode Island':'RI','South Carolina':'SC','South Dakota':'SD','Tennessee':'TN','Texas':'TX','Utah':'UT','Vermont':'VT','Virginia':'VA','Washington':'WA','West Virginia':'WV','Wisconsin':'WI','Wyoming':'WY'}
 
 def log(*a): print(time.strftime('%H:%M:%S'), *a, flush=True)
@@ -251,6 +255,118 @@ def score_counties(days, infos, clutter):
     dump({'names': {f: n for f, n in names.values()}, 'hits': county}, OUT + '/counties.json')
     return len(county)
 
+# ---------------------------------------------------------------- ZIP codes
+def zip_raster():
+    """Census ZIP code areas on the radar grid (cached). ZIPs too small to own 3 cells also use their centre cell."""
+    rp, mp = W + '/zcta.npy', W + '/zcta_meta.json'
+    if os.path.exists(rp) and os.path.exists(mp): return np.load(rp), json.load(open(mp))
+    import shapefile, zipfile
+    zp = W + '/zcta.zip'
+    if not os.path.exists(zp) and not download(ZCTA_URL, zp): raise RuntimeError('ZIP code areas not found at ' + ZCTA_URL)
+    zdir = W + '/zcta'; mk(zdir); zipfile.ZipFile(zp).extractall(zdir)
+    r = shapefile.Reader(glob.glob(zdir + '/*.shp')[0])
+    zi = [f[0] for f in r.fields[1:]].index('ZCTA5CE20')
+    recs = []
+    for sr in r.iterShapeRecords():
+        sh = sr.shape
+        if not sh.points: continue
+        x0, y0, x1, y1 = sh.bbox
+        if x1 < LO1 or x0 > LO1 + NX * D or y1 < LA1 - NY * D or y0 > LA1: continue     # Alaska, Hawaii, territories
+        pts = np.array(sh.points); parts = list(sh.parts) + [len(pts)]
+        rings = [pts[parts[i]:parts[i + 1]] for i in range(len(parts) - 1)]
+        sa = lambda q: float(np.dot(q[:-1, 0], q[1:, 1]) - np.dot(q[1:, 0], q[:-1, 1]))
+        outer = [q for q in rings if len(q) >= 3 and sa(q) < 0]                          # holes run the other way
+        if not outer: continue
+        big = max(outer, key=lambda q: -sa(q))
+        recs.append((sr.record[zi], outer, (x1 - x0) * (y1 - y0), float(big[:, 1].mean()), float(big[:, 0].mean())))
+    recs.sort(key=lambda x: -x[2])                       # big first, so a ZIP inside another is drawn on top
+    im = Image.new('I', (NX, NY), 0); dr = ImageDraw.Draw(im)
+    for n, (_, outer, _, _, _) in enumerate(recs, 1):
+        for q in outer: dr.polygon(list(zip((q[:, 0] - LO1) / D, (LA1 - q[:, 1]) / D)), fill=n)
+    zid = np.array(im, dtype=np.int32)
+    cid, names = county_raster()
+    m = (zid > 0) & (cid > 0)
+    pair, cnt = np.unique(zid[m].astype(np.int64) * 100000 + cid[m], return_counts=True)
+    zcounty = {}
+    for pr, c in zip(pair, cnt):
+        z, cc = int(pr // 100000), int(pr % 100000)
+        if c > zcounty.get(z, (0, 0))[0]: zcounty[z] = (c, cc)
+    npix = np.bincount(zid.ravel(), minlength=len(recs) + 1)
+    meta = {'zip': [''], 'lat': [0], 'lon': [0], 'place': [''], 'extra': []}
+    for n, (z, _, _, la, lo) in enumerate(recs, 1):
+        y, x = int(round((LA1 - la) / D)), int(round((lo - LO1) / D))
+        inside = 0 <= y < NY and 0 <= x < NX
+        cc = zcounty.get(n, (0, cid[y, x] if inside else 0))[1]
+        meta['zip'].append(z); meta['lat'].append(round(la, 4)); meta['lon'].append(round(lo, 4))
+        meta['place'].append(names[cc][1] if cc else '')
+        if npix[n] < 3 and inside: meta['extra'].append([n, y, x])
+    np.save(rp, zid); dump(meta, mp)
+    log(f'ZIP areas: {len(recs)} drawn, {len(meta["extra"])} small ones use their centre')
+    return zid, meta
+
+def score_zips(days, clutter):
+    """Per day: every ZIP code with 1 in or larger hail (2nd largest cell, so one radar spike is not enough)."""
+    zid, meta = zip_raster(); mk(OUT + '/z')
+    zips, places = meta['zip'], meta['place']
+    ex = np.array(meta['extra'], dtype=np.int64).reshape(-1, 3); exflat = ex[:, 1] * NX + ex[:, 2]
+    counts = []
+    for d in days:
+        ys, xs, v = load_kept(d, clutter); best = {}
+        if len(ys):
+            z = zid[ys, xs]; m = z > 0; zz, vv = z[m], v[m]
+            if len(zz):
+                o = np.lexsort((-vv, zz)); zz, vv = zz[o], vv[o]
+                starts = np.r_[0, np.nonzero(np.diff(zz))[0] + 1]; ends = np.r_[starts[1:], len(zz)]
+                for s, e in zip(starts, ends): best[int(zz[s])] = float(vv[s + min(1, e - s - 1)])
+            if len(ex):
+                flat = ys.astype(np.int64) * NX + xs; o = np.argsort(flat); fs, vs = flat[o], v[o]
+                i = np.minimum(np.searchsorted(fs, exflat), len(fs) - 1); ok = fs[i] == exflat
+                for n, val in zip(ex[ok, 0], vs[i[ok]]): best[int(n)] = max(best.get(int(n), 0.0), float(val))
+        rows = sorted(([zips[n], int(round(val / 25.4 * 100)), places[n]] for n, val in best.items() if val >= 25.4), key=lambda r: (r[2], r[0]))
+        out = f'{OUT}/z/{d}.json'; counts.append(len(rows))
+        if rows: dump(rows, out)
+        elif os.path.exists(out): os.remove(out)
+    return counts
+
+# ---------------------------------------------------------------- alerts
+def fmt_day(d): return f"{MONTHS[int(d[4:6]) - 1]} {int(d[6:8])}"
+def inch(h): return f"{h / 100:.2f}".rstrip('0').rstrip('.') + ' in'
+
+def alert_text(c, d, hit):
+    top = max(r[1] for r in hit)
+    lines = [f"Hail alert for {c['name']}: hail up to {inch(top)} hit {len(hit)} ZIP code{'s' if len(hit) > 1 else ''} in your area on {fmt_day(d)}.", '']
+    by = {}
+    for z, size, place in hit: by.setdefault(place or 'Other', []).append(f'{z} ({inch(size)})')
+    for place, zs in by.items(): lines.append(f'{place}: ' + ', '.join(zs))
+    lines += ['', 'ZIPs for ad targeting: ' + ', '.join(r[0] for r in hit), f'Map of the storm: {SITE_URL}?day={d}']
+    return '\n'.join(lines)
+
+def alerts(dry_day=None):
+    """Areas live in work/alerts.json (kept off the public repo): [{name, lat, lon, radius_mi, min_in, deliver}].
+    deliver 'log' writes the message to work/alerts/ only; nothing is sent anywhere yet."""
+    cp = W + '/alerts.json'
+    if not os.path.exists(cp): log('alerts: no work/alerts.json, nothing to check'); return
+    cfg = json.load(open(cp)); idx = json.load(open(OUT + '/index.json')); _, meta = zip_raster()
+    where = {z: (la, lo) for z, la, lo in zip(meta['zip'], meta['lat'], meta['lon'])}
+    stp = W + '/state.json'; state = json.load(open(stp)) if os.path.exists(stp) else {}
+    days = [x['d'] for x in idx['days']]; last = state.get('alerted_through')
+    todo = [dry_day] if dry_day else ([d for d in days if d > last] if last else days[-1:])
+    mk(W + '/alerts'); sent = 0
+    for d in todo:
+        zp = f'{OUT}/z/{d}.json'; rows = json.load(open(zp)) if os.path.exists(zp) else []
+        for c in cfg:
+            lat0, lon0 = c['lat'], c['lon']
+            near = lambda z: z in where and np.hypot((where[z][0] - lat0) * 69.0, (where[z][1] - lon0) * 69.0 * np.cos(np.radians(lat0))) <= c['radius_mi']
+            hit = [r for r in rows if r[1] >= round(c.get('min_in', 1.0) * 100) and near(r[0])]
+            if not hit: continue
+            text = alert_text(c, d, hit); slug = ''.join(ch for ch in c['name'].lower() if ch.isalnum())[:30]
+            with open(f"{W}/alerts/{d}-{slug}{'-dryrun' if dry_day else ''}.txt", 'w') as f: f.write(text + '\n')
+            mode = c.get('deliver', 'log')
+            log(f"ALERT {c['name']} {d}: {len(hit)} ZIPs, deliver={mode}" + (' (dry run)' if dry_day else '') + ('' if mode == 'log' else ' (only log delivery is built; not sent)'))
+            print(text, flush=True); sent += 1
+    if not dry_day and days: state['alerted_through'] = days[-1]; dump(state, stp)
+    log(f'alerts: {len(todo)} day(s) checked, {sent} alert(s) written')
+
 def build():
     t0 = time.time(); mk(W + '/kept', W + '/proc', OUT + '/d', OUT + '/p')
     days = sorted(os.path.basename(f)[:8] for f in glob.glob(W + '/mesh/*.grib2.gz') if os.path.basename(f)[:8] >= START.strftime('%Y%m%d'))
@@ -282,6 +398,7 @@ def build():
         if pid in touched or not os.path.exists(f'{OUT}/p/{pid}.json'):
             draw_period(pid, pdays); log('period', pid, os.path.getsize(f'{OUT}/p/{pid}.json'))
     nc = score_counties(days, infos, clutter)
+    for info, n in zip(infos, score_zips(days, clutter)): info['zips1'] = n
     dump({'days': infos, 'reports': reps, 'periods': [{'id': p, 'n': len(v)} for p, v in periods.items()],
           'clutterDays': CLUTTER, 'updated': dt.datetime.now(dt.timezone.utc).strftime('%Y-%m-%dT%H:%MZ')}, OUT + '/index.json')
     state.update(sig=sig, last_day=days[-1], built=time.strftime('%Y-%m-%d %H:%M')); dump(state, stp)
@@ -291,4 +408,5 @@ if __name__ == '__main__':
     cmd = sys.argv[1] if len(sys.argv) > 1 else ''
     if cmd == 'fetch': fetch()
     elif cmd == 'build': build()
+    elif cmd == 'alerts': alerts(sys.argv[3] if len(sys.argv) > 3 and sys.argv[2] == '--day' else None)
     else: sys.exit(__doc__)
