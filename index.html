@@ -30,6 +30,12 @@ h3{font-size:12px;color:var(--muted);margin:18px 0 8px;font-weight:600;letter-sp
 .card ul{margin:6px 0 0;padding-left:0;list-style:none}
 .card li{margin:5px 0;display:flex;gap:8px;align-items:baseline}
 .card a{color:var(--accent);font-weight:600;text-decoration:none}
+.zips{margin-top:10px;border-top:1px solid var(--line);padding-top:10px}
+.zrow{margin:8px 0}
+.zrow .zhead{display:flex;justify-content:space-between;align-items:center;gap:8px;font-weight:600;font-size:13.5px}
+.zrow .zlist{font-size:13px;color:var(--muted);margin-top:2px;word-break:break-word}
+.copy{font:inherit;font-size:12px;border:1px solid var(--line);background:var(--chip);color:var(--ink);border-radius:8px;padding:3px 9px;cursor:pointer;flex:none}
+.copy.done{background:var(--on);color:var(--on-ink)}
 .muted{color:var(--muted);font-size:12.5px}
 .key{display:grid;gap:7px}
 .key div{display:flex;align-items:center;gap:10px}
@@ -182,9 +188,30 @@ function showDay(d){
   if(x?.bbox){const [s,w,n,e]=x.bbox;map.flyToBounds([[s,w],[n,e]],{padding:[40,40],duration:.7,maxZoom:9})}
   refresh();
   setResult(`<div class="card"><h2>Storm of ${fmt(d)}</h2><p>Biggest hail around ${x.place}, up to ${inch(dayMax[k])}.</p>
-    <p class="muted">Showing this day only. Zoom in to see the storm paths street by street. <a href="#" id="back">Back to all months</a></p></div>`);
-  document.getElementById('back').onclick=e=>{e.preventDefault();perEl.firstChild.click();setResult('')};
+    <p class="muted">Showing this day only. Zoom in to see the storm paths street by street. <a href="#" id="back">Back to all months</a></p>
+    <div class="zips" id="zips"><span class="muted">Loading ZIP codes</span></div></div>`);
+  document.getElementById('back').onclick=e=>{e.preventDefault();perEl.firstChild.click();setResult('');history.replaceState(null,'',location.pathname)};
+  history.replaceState(null,'','?day='+d);
+  zipList(d);
 }
+// ZIP codes with roof-damaging hail on one storm day, grouped by county, ready to paste into ad targeting
+async function zipList(d){
+  let rows=[]; try{ rows=x0(await get(`data/z/${d}.json`)); }catch(e){}
+  const el=document.getElementById('zips'); if(!el||view.id!==d) return;
+  if(!rows.length){ el.innerHTML='<span class="muted">No ZIP codes with 1 in or larger hail on this day.</span>'; return; }
+  const by={}; rows.forEach(([z,h,place])=>(by[place||'Other']??=[]).push([z,h]));
+  const groups=Object.entries(by).sort((a,b)=>b[1].length-a[1].length);
+  el.innerHTML=`<div class="zrow"><div class="zhead"><span>${rows.length} ZIP code${rows.length>1?'s':''} with 1 in or larger hail</span><button class="copy" data-z="${rows.map(r=>r[0]).join(', ')}">Copy all</button></div>
+    <div class="zlist">For ad targeting: paste into the location box.</div></div>`+
+    groups.map(([place,zs])=>`<div class="zrow"><div class="zhead"><span>${place}</span><button class="copy" data-z="${zs.map(z=>z[0]).join(', ')}">Copy</button></div>
+    <div class="zlist">${zs.map(([z,h])=>`${z} <span style="color:${SIZES[sizeOf(h)].c}">&#9679;</span> ${inch(h)}`).join(', ')}</div></div>`).join('');
+  el.querySelectorAll('.copy').forEach(b=>b.onclick=async()=>{
+    try{ await navigator.clipboard.writeText(b.dataset.z); }
+    catch(e){ const t=document.createElement('textarea'); t.value=b.dataset.z; document.body.appendChild(t); t.select(); document.execCommand('copy'); t.remove(); }
+    const old=b.textContent; b.textContent='Copied'; b.classList.add('done'); setTimeout(()=>{b.textContent=old;b.classList.remove('done')},1500);
+  });
+}
+const x0=r=>Array.isArray(r)?r:[];
 
 // county card (zoomed out)
 function countyCard(fips){
@@ -240,6 +267,7 @@ satBtn.onclick=()=>{isSat=!isSat;satBtn.textContent=isSat?'Street map':'Satellit
   if(isSat){map.removeLayer(streets);sat.addTo(map);satLabels.addTo(map)}else{map.removeLayer(sat);map.removeLayer(satLabels);streets.addTo(map)}};
 
 sync();listStorms();lastLow=map.getZoom()<SWITCH_ZOOM;refresh();
+const askDay=new URLSearchParams(location.search).get('day'); if(askDay&&days.some(x=>x.d===askDay)) showDay(askDay);
 })();
 </script>
 </body>
