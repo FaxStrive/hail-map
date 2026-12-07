@@ -4,3 +4,4 @@ __pycache__/
 site/data/*
 !site/data/counties-10m.json
 .DS_Store
+!site/data/zip-owners.json

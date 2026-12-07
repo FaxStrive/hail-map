@@ -50,6 +50,17 @@ h3{font-size:12px;color:var(--muted);margin:18px 0 8px;font-weight:600;letter-sp
 .hint{position:absolute;left:50%;bottom:22px;transform:translateX(-50%);z-index:500;background:rgba(24,25,28,.85);color:#fff;font-size:13px;padding:7px 14px;border-radius:999px;pointer-events:none;white-space:nowrap}
 .mapbtn{position:absolute;right:12px;top:12px;z-index:500;font:inherit;font-size:13px;background:#fff;color:#18191c;border:1px solid #cfcfcf;border-radius:8px;padding:7px 12px;cursor:pointer;box-shadow:0 1px 4px rgba(0,0,0,.15)}
 .base-gray{filter:grayscale(1) contrast(.85) brightness(1.05)}
+.req{margin-top:12px;border-top:1px solid var(--line);padding-top:12px}
+.req h2{font-size:15px;margin:0 0 4px}
+.req label{display:block;font-size:13px;font-weight:600;margin:10px 0 4px}
+.req input,.req textarea{width:100%;font:inherit;font-size:13.5px;padding:8px 10px;border:1px solid var(--line);border-radius:9px;background:var(--panel);color:var(--ink)}
+.req .two{display:grid;grid-template-columns:1fr 1fr;gap:6px;margin-top:8px}
+.req .price{display:flex;justify-content:space-between;align-items:baseline;background:var(--chip);border-radius:10px;padding:9px 12px;margin-top:10px}
+.req .price b{font-size:20px}
+.req button[type=submit]{width:100%;margin-top:10px;font:inherit;font-weight:600;border:0;border-radius:10px;padding:11px;background:var(--on);color:var(--on-ink);cursor:pointer}
+.req button[disabled]{opacity:.5;cursor:not-allowed}
+.tools{display:flex;flex-wrap:wrap;gap:4px 10px;align-items:baseline;margin:-8px 0 14px;font-size:13px}
+.tools a{color:var(--accent);font-weight:600;text-decoration:none}
 .leaflet-container{font:inherit;background:#e9e9e9}
 @media (max-width:760px){
   body{flex-direction:column-reverse}
@@ -63,6 +74,7 @@ h3{font-size:12px;color:var(--muted);margin:18px 0 8px;font-weight:600;letter-sp
 <aside id="side">
   <h1>Hail Map</h1>
   <p class="sub" id="sub">Where hail hit</p>
+  <p class="tools"><a href="https://roofmyhome-site.vercel.app/measure">Measure a roof</a><span class="muted">Homeowner contacts: pick a storm, then request them.</span></p>
 
   <form class="search" id="search">
     <input id="addr" placeholder="Type an address" autocomplete="off">
@@ -80,6 +92,7 @@ h3{font-size:12px;color:var(--muted);margin:18px 0 8px;font-weight:600;letter-sp
   <ul class="storms" id="storms"></ul>
 
   <p class="foot">Source: NOAA weather radar (MRMS hail size estimate) and NOAA storm reports. Radar estimates the largest hailstone in each square kilometer. Radar glitches and specks are removed. A storm day runs 7am to 7am Eastern. Updated every morning with the day before.</p>
+  <p class="foot">Plan: $297 a month, hail map included. Roof measure $2 per roof. Homeowner contacts $0.005 each.</p>
 </aside>
 <div id="mapwrap">
   <div id="map"></div>
@@ -198,7 +211,7 @@ function showDay(d){
 async function zipList(d){
   let rows=[]; try{ rows=x0(await get(`data/z/${d}.json`)); }catch(e){}
   const el=document.getElementById('zips'); if(!el||view.id!==d) return;
-  if(!rows.length){ el.innerHTML='<span class="muted">No ZIP codes with 1 in or larger hail on this day.</span>'; return; }
+  if(!rows.length){ el.innerHTML='<span class="muted">No ZIP codes with 1 in or larger hail on this day.</span>'; requestBox(el,d,[],''); return; }
   const by={}; rows.forEach(([z,h,place])=>(by[place||'Other']??=[]).push([z,h]));
   const groups=Object.entries(by).sort((a,b)=>b[1].length-a[1].length);
   el.innerHTML=`<div class="zrow"><div class="zhead"><span>${rows.length} ZIP code${rows.length>1?'s':''} with 1 in or larger hail</span><button class="copy" data-z="${rows.map(r=>r[0]).join(', ')}">Copy all</button></div>
@@ -210,8 +223,51 @@ async function zipList(d){
     catch(e){ const t=document.createElement('textarea'); t.value=b.dataset.z; document.body.appendChild(t); t.select(); document.execCommand('copy'); t.remove(); }
     const old=b.textContent; b.textContent='Copied'; b.classList.add('done'); setTimeout(()=>{b.textContent=old;b.classList.remove('done')},1500);
   });
+  requestBox(el,d,rows.map(r=>r[0]),days.find(x=>x.d===d)?.place||'');
 }
 const x0=r=>Array.isArray(r)?r:[];
+// Contact requests go to the roof site, which forwards them to the CRM webhook. ?api= points a test copy elsewhere.
+const API=new URLSearchParams(location.search).get('api')||'https://roofmyhome-site.vercel.app', PER=0.005;
+let ownersP=null; const owners=()=>ownersP??=get('data/zip-owners.json').catch(e=>{ownersP=null;throw e});
+const usd=n=>n.toLocaleString('en-US',{style:'currency',currency:'USD'});
+const esc=t=>String(t).replace(/[&<>"]/g,c=>({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;'}[c]));
+async function requestBox(el,d,zs,place){
+  const box=document.createElement('div'); box.className='req'; el.appendChild(box);
+  box.innerHTML=`<h2>Request homeowner contacts</h2><p class="muted">Owner contacts for the homes in these ZIP codes, $${PER} each.</p>
+    <form novalidate><label>ZIP codes<textarea name="zips" rows="3">${esc(zs.join(', '))}</textarea></label><span class="muted" data-k="avail">Counting homes</span>
+    <label>How many contacts<input name="n" type="number" min="1" step="1" inputmode="numeric"></label>
+    <div class="price"><span class="muted" data-k="calc"></span><b data-k="total">$0.00</b></div>
+    <div class="two"><input name="company" placeholder="Company" autocomplete="organization"><input name="name" placeholder="Your name" autocomplete="name">
+    <input name="email" type="email" placeholder="Email" autocomplete="email"><input name="phone" type="tel" placeholder="Phone" autocomplete="tel"></div>
+    <textarea name="notes" rows="2" placeholder="Anything else (record types, deadline)" style="margin-top:6px"></textarea>
+    <button type="submit" disabled>Request contacts</button><p class="muted" data-k="err"></p></form>`;
+  const f=box.querySelector('form'), q=k=>box.querySelector(`[data-k="${k}"]`);
+  let own={}; try{ own=await owners(); }catch(e){}
+  let avail=0, typed=false;
+  const zipsOf=()=>[...new Set(f.zips.value.match(/\b\d{5}\b/g)||[])];
+  const upd=()=>{
+    const z=zipsOf(); avail=z.reduce((a,x)=>a+(own[x]||0),0);
+    q('avail').textContent=`${z.length} ZIP code${z.length===1?'':'s'}, ${avail.toLocaleString('en-US')} owner-occupied homes (Census)`;
+    if(!typed) f.n.value=avail; f.n.max=avail||'';
+    const n=Math.max(0,Math.min(Math.floor(+f.n.value||0),avail||Infinity));
+    q('calc').textContent=`${n.toLocaleString('en-US')} x $${PER}`; q('total').textContent=usd(n*PER);
+    const btn=f.querySelector('button[type=submit]'); btn.textContent=`Request ${n.toLocaleString('en-US')} contacts`;
+    btn.disabled=!(z.length&&n>0&&f.elements.name.value.trim()&&/^\S+@\S+\.\S+$/.test(f.email.value));
+    return {z,n};
+  };
+  f.zips.oninput=()=>{typed=false;upd()}; f.n.oninput=()=>{typed=true;upd()}; f.elements.name.oninput=f.email.oninput=upd; upd();
+  f.onsubmit=async e=>{
+    e.preventDefault(); const {z,n}=upd(); const btn=f.querySelector('button[type=submit]'); if(btn.disabled) return;
+    btn.disabled=true; btn.textContent='Sending'; q('err').textContent='';
+    try{
+      const r=await fetch(API+'/api/data-request',{method:'POST',headers:{'content-type':'application/json'},body:JSON.stringify({zips:z,contacts:n,day:d,place,
+        company:f.company.value,name:f.elements.name.value,email:f.email.value,phone:f.phone.value,notes:f.notes.value})});
+      const j=await r.json(); if(!r.ok||!j.ok) throw new Error('send');
+      box.innerHTML=`<h2>Request received</h2><p>${j.contacts.toLocaleString('en-US')} homeowner contacts, ${usd(j.total)}. We will reach you at <b></b> with the list.</p>`;
+      box.querySelector('b').textContent=f.email.value;
+    }catch(err){ q('err').textContent='That did not go through. Try again in a minute.'; upd(); }
+  };
+}
 
 // county card (zoomed out)
 function countyCard(fips){
