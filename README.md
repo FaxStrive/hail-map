@@ -15,6 +15,15 @@ Live: https://faxstrive.github.io/hail-map/
 - `run-daily.sh` runs all three on the mini (build under build-lock), then commits `site/` to the `gh-pages`
   branch, which GitHub Pages serves.
 
+- Radar faults: `radar_fault` in `hailmap.py` drops shapes that cannot be hail (over 8 in, mostly 2 in or more with no
+  storm report near, circle edges, and the Reno radar's streaks over Nevada). The numbers behind it are in the comment.
+- Today: `live.py` reads NOAA's 30 minute files since 12Z and writes `site/data/live.json`. `run-live.sh` publishes it every
+  30 minutes (`com.nbm.hailmap-live.plist`). `live.py --replay 20261205` rebuilds a past day; it matches the daily map.
+- Older years: `history.py keep <year>`, then `draw 90` until it stops exiting 4, `score`, `export` and `zips`, each under its own build-lock. NOAA's files start 2020-10-14. Output: more days
+  in `site/data/d` and `z`, `history.json` (the list), and `zip/<first 3 digits>.json` (every hail day per ZIP code).
+  `run-daily.sh` runs `history.py zips` each morning so the ZIP files stay current.
+- `lock.sh` keeps the daily and the half hour job from publishing at the same time.
+
 ## Mini install (once)
 
     git clone https://github.com/FaxStrive/hail-map.git ~/hailmap

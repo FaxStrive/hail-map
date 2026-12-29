@@ -12,6 +12,7 @@ redrawn; everything is redrawn when the glitch mask or BUILD_VERSION changes.
 import os, sys, json, csv, glob, time, hashlib, datetime as dt, urllib.request, urllib.error
 import numpy as np
 from scipy import ndimage
+from scipy.spatial import cKDTree
 import matplotlib; matplotlib.use('Agg')
 from matplotlib.figure import Figure
 from PIL import Image, ImageDraw
@@ -21,7 +22,7 @@ import grib_mesh
 ROOT = os.environ.get('HAILMAP_ROOT', os.path.dirname(os.path.abspath(__file__)))
 W = ROOT + '/work'; OUT = ROOT + '/site/data'
 START = dt.date(2026, 6, 2)
-BUILD_VERSION = 1            # bump to force a full redraw after changing the drawing code
+BUILD_VERSION = 2            # bump to force a full redraw after changing the drawing code
 NY, NX, LA1, LO1, D = 3500, 7000, 54.995, -129.995, 0.01
 TH = 19.05                   # 0.75 in, in mm
 MINPIX = 6                   # radar specks smaller than this are dropped
@@ -162,8 +163,14 @@ def crop(mask):
 # ---------------------------------------------------------------- build
 def keep_day(day, land):
     """Step 1: land-only hail >= 0.75 in with specks removed, saved sparse."""
-    g = grib_mesh.read(f'{W}/mesh/{day}.grib2.gz'); d = g['data']
+    keep_grid(day, read_grid(f'{W}/mesh/{day}.grib2.gz'), land)
+
+def read_grid(path):
+    g = grib_mesh.read(path); d = g['data']
     assert d.shape == (NY, NX) and abs(g['la1'] - LA1) < 1e-6, 'grid changed'
+    return d
+
+def keep_grid(day, d, land):
     m = (d >= TH) & land
     lab, n = ndimage.label(m, structure=np.ones((3, 3)))
     if n:
@@ -173,7 +180,88 @@ def keep_day(day, land):
 
 def load_kept(day, clutter):
     z = np.load(f'{W}/kept/{day}.npz'); ys, xs, v = z['ys'].astype(int), z['xs'].astype(int), z['v']
-    ok = ~clutter[ys, xs]; return ys[ok], xs[ok], v[ok]
+    ok = ~clutter[ys, xs]; ys, xs, v = ys[ok], xs[ok], v[ok]
+    bad = radar_fault(day, ys, xs, v); return ys[~bad], xs[~bad], v[~bad]
+
+# ---- radar faults. Checked on 2020-10-14 to 2026-12-28, 45,406 shapes: storms with a report nearby have 1 percent of
+# their area at 2 in or more (99.9 percent of them under 36 percent) and top out near 5 in. Faults look nothing like that.
+MAX_REAL = 8.0 * 25.4        # the largest hailstone on record in the US is 8 in
+BIG_SHARE = 0.30             # share of a shape at 2 in or more, with no report near it
+RENO = (39.754, -119.461)    # KRGX: on some days its beams show up as long thin streaks, or a wide fan, across Nevada
+
+# (south, north, west, east, day or None): the same false echo in the same place on many days, or one known bad day
+SPOTS = [(26.4, 27.7, -97.78, -97.38, None), (42.62, 42.88, -74.05, -73.62, None), (39.5, 43.5, -125.0, -122.8, '20220319')]
+
+LIVE = False                 # live.py sets this: reports of a storm still going on have not come in yet
+QUIET_SIZE = 2.5 * 25.4      # from November to March, on a day without one hail report in the US, a shape this big is a fault.
+                             # Not in the warm months: real storms over empty desert go unreported (2026-09-30, West Texas)
+
+def near_reports(day):
+    out = []
+    for f in (day, (dt.datetime.strptime(day, '%Y%m%d') + dt.timedelta(days=1)).strftime('%Y%m%d')):
+        if os.path.exists(f'{W}/spc/{f}.csv'):
+            for r in csv.DictReader(open(f'{W}/spc/{f}.csv', errors='replace')):
+                try: out.append((float(r['Lat']), float(r['Lon'])))
+                except (ValueError, KeyError, TypeError): pass
+    return out
+
+def is_arc(x, y):
+    """A thin piece of a circle 60 to 480 km across its radius: the edge of a radar's range, not a storm."""
+    if len(x) < 40 or np.hypot(np.ptp(x), np.ptp(y)) < 60: return False
+    cx, cy = x.mean(), y.mean(); u, w = x - cx, y - cy
+    sol, *_ = np.linalg.lstsq(np.c_[u, w, np.ones(len(u))], u * u + w * w, rcond=None)
+    a, b = sol[0] / 2, sol[1] / 2; rad = np.sqrt(max(sol[2] + a * a + b * b, 0)); r = np.hypot(u - a, w - b)
+    th = np.arctan2(w - b, u - a); th = np.angle(np.exp(1j * (th - np.angle(np.exp(1j * th).mean())))); half = np.ptp(th) / 2
+    return 60 <= rad <= 480 and r.std() <= 4 and rad * (1 - np.cos(half)) >= 8 + 3 * r.std()      # really bent, not a straight swath
+
+def radar_fault(day, ys, xs, v, why=None):
+    """True for every cell that belongs to a radar fault. A storm somebody reported is only dropped when it is impossible."""
+    bad = np.zeros(len(ys), bool)
+    if len(ys) < MINPIX: return bad
+    la, lo = LA1 - ys * D, LO1 + xs * D
+    y0, x0 = ys.min(), xs.min(); g = np.zeros((ys.max() - y0 + 1, xs.max() - x0 + 1), bool); g[ys - y0, xs - x0] = True
+    lab, _ = ndimage.label(g, structure=np.ones((3, 3))); l = lab[ys - y0, xs - x0]
+    o = np.argsort(l, kind='stable'); cuts = np.r_[0, np.nonzero(np.diff(l[o]))[0] + 1, len(l)]
+    parts = [o[i:j] for i, j in zip(cuts[:-1], cuts[1:])]; reps = near_reports(day)
+    def reported(i):
+        c = np.cos(np.radians(la[i].mean()))
+        return any(np.hypot((la[i] - a) * 111.3, (lo[i] - b) * 111.3 * c).min() <= CONF_KM for a, b in reps if abs(a - la[i].mean()) < 6 and abs(b - lo[i].mean()) < 8)
+    if not reps and not LIVE and day[4:6] in ('11', '12', '01', '02', '03'):
+        loud = [i for i in parts if v[i].max() >= QUIET_SIZE]
+        for i in (parts if len(loud) >= 3 else loud):            # three or more: the whole day is bad
+            bad[i] = True
+            if why is not None: why.append(('quiet', len(i), round(float(la[i].mean()), 2), round(float(lo[i].mean()), 2), round(float(v[i].max() / 25.4), 1)))
+        parts = [i for i in parts if not bad[i[0]]]
+    beams, big = [], []
+    RX = (lo - RENO[1]) * np.cos(np.radians((la + RENO[0]) / 2)) * 111.3; RY = (la - RENO[0]) * 111.3
+    def drop(i, reason):
+        bad[i] = True
+        if len(i) >= 200 and reason != 'spot': big.append(i)
+        if why is not None: why.append((reason, len(i), round(float(la[i].mean()), 2), round(float(lo[i].mean()), 2), round(float(v[i].max() / 25.4), 1)))
+    for i in parts:
+        share = float((v[i] >= 50.8).mean()); top = float(v[i].max())
+        if share > .5 and len(i) >= 300: drop(i, 'solid'); continue
+        x, y = RX[i], RY[i]; far = 150 < np.hypot(x.mean(), y.mean()) < 520
+        spot = any(a < la[i].mean() < b and c < lo[i].mean() < e and q in (None, day) for a, b, c, e, q in SPOTS)
+        if not (spot or top > MAX_REAL or share > BIG_SHARE or len(i) >= 25): continue
+        c = np.cos(np.radians(la[i].mean()))
+        arc = is_arc(lo[i] * c * 111.3, la[i] * 111.3); streak = False
+        if far and len(i) >= 25:
+            w, e = np.linalg.eigh(np.cov(np.vstack([x, y]))); long, wide = 4 * np.sqrt(w[1]), 4 * np.sqrt(max(w[0], .05))
+            off = abs(np.degrees(np.arctan2(y.mean(), x.mean())) % 180 - np.degrees(np.arctan2(e[1, 1], e[0, 1])) % 180)
+            streak = long >= 35 and long / wide >= 6 and min(off, 180 - off) <= 4 or (len(i) >= 800 and -118.5 < lo[i].mean() < -113.5 and 37 < la[i].mean() < 42)
+        if not (spot or top > MAX_REAL or share > BIG_SHARE or arc or streak) or reported(i): continue
+        if streak: beams.append(np.degrees(np.arctan2(y.mean(), x.mean())))
+        drop(i, 'spot' if spot else 'arc' if arc else 'reno' if streak else 'size' if top > MAX_REAL else 'share')
+    if beams or big:                                         # crumbs: small unreported pieces beside a fault
+        tree = cKDTree(np.vstack([np.c_[la[i][::7] * 111.3, lo[i][::7] * 111.3 * .77] for i in big])) if big else None
+        for i in parts:
+            if bad[i[0]]: continue
+            az = np.degrees(np.arctan2(RY[i].mean(), RX[i].mean())); R = np.hypot(RX[i].mean(), RY[i].mean())
+            beside = 150 < R < 520 and any(abs(az - b) <= 4 for b in beams)
+            if not beside and tree is not None: beside = tree.query([la[i].mean() * 111.3, lo[i].mean() * 111.3 * .77])[0] <= 60
+            if beside and not reported(i): drop(i, 'crumb')
+    return bad
 
 def draw_day(k, day, clutter, reps):
     """Step 2: split confirmed and radar-only hail, draw the day's paths, cache sparse grids for the periods."""
@@ -323,6 +411,7 @@ def score_zips(days, clutter):
                 i = np.minimum(np.searchsorted(fs, exflat), len(fs) - 1); ok = fs[i] == exflat
                 for n, val in zip(ex[ok, 0], vs[i[ok]]): best[int(n)] = max(best.get(int(n), 0.0), float(val))
         rows = sorted(([zips[n], int(round(val / 25.4 * 100)), places[n]] for n, val in best.items() if val >= 25.4), key=lambda r: (r[2], r[0]))
+        if not os.path.exists(f'{OUT}/d/{d}.json'): rows = []      # nothing drawn that day: only crumbs around a radar glitch
         out = f'{OUT}/z/{d}.json'; counts.append(len(rows))
         if rows: dump(rows, out)
         elif os.path.exists(out): os.remove(out)
@@ -367,7 +456,8 @@ def alerts(dry_day=None):
     if not dry_day and days: state['alerted_through'] = days[-1]; dump(state, stp)
     log(f'alerts: {len(todo)} day(s) checked, {sent} alert(s) written')
 
-def build():
+def build(limit=0):
+    """With a limit, a full redraw stops after that many days and exits 4, so other jobs get build-lock in between."""
     t0 = time.time(); mk(W + '/kept', W + '/proc', OUT + '/d', OUT + '/p')
     days = sorted(os.path.basename(f)[:8] for f in glob.glob(W + '/mesh/*.grib2.gz') if os.path.basename(f)[:8] >= START.strftime('%Y%m%d'))
     if not days: sys.exit('no radar days: run fetch first')
@@ -386,14 +476,24 @@ def build():
     stp = W + '/state.json'; state = json.load(open(stp)) if os.path.exists(stp) else {}
     full = state.get('sig') != sig
     reps = read_reports(days)
-    redo = set(days) if full else set(new) | set(days[-RECHECK_DAYS:]) | {d for d in days if not os.path.exists(f'{W}/proc/{d}.npz')}
+    redo = set(new) | set(days[-RECHECK_DAYS:]) | {d for d in days if not os.path.exists(f'{W}/proc/{d}.npz')}
+    if full:
+        left = state['left'] if state.get('left_sig') == sig else days
+        redo = set(left)
+        if limit and len(redo) > limit:
+            now = sorted(redo)[:limit]; redo = set(now)
+            log(f'full redraw in pieces: {len(now)} of {len(left)} days left')
+            for k, d in enumerate(days):
+                if d in redo: draw_day(k, d, clutter, reps)
+            state.update(left_sig=sig, left=sorted(set(left) - redo)); dump(state, stp); sys.exit(4)
+        redo |= set(days[-RECHECK_DAYS:])
     log(f'drawing {len(redo)} days' + (' (full redraw)' if full else ''))
     for k, d in enumerate(days):
         if d in redo: draw_day(k, d, clutter, reps)
     infos = [json.loads(str(np.load(f'{W}/proc/{d}.npz')['info'])) for d in days]
     periods = {'all': days}
     for d in days: periods.setdefault(d[:6], []).append(d)
-    touched = {'all'} | {d[:6] for d in redo}
+    touched = {'all'} | {d[:6] for d in (days if full else redo)}
     for pid, pdays in periods.items():
         if pid in touched or not os.path.exists(f'{OUT}/p/{pid}.json'):
             draw_period(pid, pdays); log('period', pid, os.path.getsize(f'{OUT}/p/{pid}.json'))
@@ -401,12 +501,13 @@ def build():
     for info, n in zip(infos, score_zips(days, clutter)): info['zips1'] = n
     dump({'days': infos, 'reports': reps, 'periods': [{'id': p, 'n': len(v)} for p, v in periods.items()],
           'clutterDays': CLUTTER, 'updated': dt.datetime.now(dt.timezone.utc).strftime('%Y-%m-%dT%H:%MZ')}, OUT + '/index.json')
+    state.pop('left', None); state.pop('left_sig', None)
     state.update(sig=sig, last_day=days[-1], built=time.strftime('%Y-%m-%d %H:%M')); dump(state, stp)
     log(f'done: through {days[-1]}, {len(reps)} reports, {nc} counties with hail, {time.time() - t0:.0f}s')
 
 if __name__ == '__main__':
     cmd = sys.argv[1] if len(sys.argv) > 1 else ''
     if cmd == 'fetch': fetch()
-    elif cmd == 'build': build()
+    elif cmd == 'build': build(int(sys.argv[2]) if len(sys.argv) > 2 else 0)
     elif cmd == 'alerts': alerts(sys.argv[3] if len(sys.argv) > 3 and sys.argv[2] == '--day' else None)
     else: sys.exit(__doc__)
