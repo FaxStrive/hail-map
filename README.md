@@ -19,9 +19,10 @@ Live: https://faxstrive.github.io/hail-map/
   storm report near, circle edges, and the Reno radar's streaks over Nevada). The numbers behind it are in the comment.
 - Today: `live.py` reads NOAA's 30 minute files since 12Z and writes `site/data/live.json`. `run-live.sh` publishes it every
   30 minutes (`com.nbm.hailmap-live.plist`). `live.py --replay 20261205` rebuilds a past day; it matches the daily map.
-- Older years: `history.py keep <year>`, then `draw 90` until it stops exiting 4, `score`, `export` and `zips`, each under its own build-lock. NOAA's files start 2020-10-14. Output: more days
-  in `site/data/d` and `z`, `history.json` (the list), and `zip/<first 3 digits>.json` (every hail day per ZIP code).
-  `run-daily.sh` runs `history.py zips` each morning so the ZIP files stay current.
+- Two years: the map publishes a rolling two years, since roofers work recent storms. Days before the daily map come from
+  `history.py keep <year>`, then `draw 90` until it stops exiting 4, `score` and `export`, each under its own build-lock. Output: more
+  days in `site/data/d` and `z`, and `history.json` (the list). `run-daily.sh` runs `history.py recent` each morning: it drops
+  days over two years old and refreshes `zip/<first 3 digits>.json` (hail days per ZIP code) and `year.webp` (the last 12 months).
 - `lock.sh` keeps the daily and the half hour job from publishing at the same time.
 
 ## Mini install (once)

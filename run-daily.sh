@@ -19,7 +19,7 @@ for _ in $(seq 60); do
   [ $RC -eq 4 ] || break
 done
 [ $RC -eq 0 ] || { echo "FAIL build"; exit 1; }
-"$PY" history.py zips || echo "WARN zip history failed"
+"$PY" history.py recent || echo "WARN two year window failed"
 "$PY" -I hailmap.py alerts || echo "WARN alerts failed"   # log-only: writes work/alerts/, sends nothing
 
 # publish: a gh-pages clone kept in work/publish gets the new site and one commit per day

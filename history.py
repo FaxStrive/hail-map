@@ -1,14 +1,16 @@
 #!/usr/bin/env python3
-"""Hail days before the daily map starts: 2020-10-14 (first NOAA file) to the day before hailmap.START.
-  history.py keep 2023     download and keep one year (radar files are removed once read)
+"""Hail days before the daily map starts, and the two year window that is published.
+  history.py keep 2025     download and keep one year (radar files are removed once read; NOAA has them from 2020-10-14)
   history.py draw 90       paths for up to 90 days that have none yet; exit 4 means more to do, so run it again
   history.py score         ZIP codes and the index for every kept day
-  history.py year 2023     the whole year in one file, for its picture
-  history.py export        copy the days with 1 in or larger hail into site/data, with one list of them (history.json)
-  history.py zips          one small file per 3 digit ZIP area with every hail day, history and daily map together"""
+  history.py export        copy the days with 1 in or larger hail from the last two years into site/data (list: history.json)
+  history.py recent        every morning: drop days over two years old, one small file per 3 digit ZIP area with its
+                           hail days, and year.webp, a picture of the last 12 months"""
 import collections, datetime as dt, glob, json, os, shutil, sys, time
 from concurrent.futures import ThreadPoolExecutor
 import numpy as np
+from PIL import Image
+from scipy import ndimage
 import hailmap as H, side
 
 FIRST = dt.date(2020, 10, 14); LAST = H.START - dt.timedelta(days=1)
@@ -76,13 +78,14 @@ def score():
         infos += inf
     H.dump({'days': infos}, H.OUT + '/index.json'); H.log(f'history scored: {len(infos)} days, {time.time() - t0:.0f}s')
 
-def year(y):
-    w = side.use('history', SHARED); H.rdp = lambda p, eps: _rdp(p, 0.003); H.draw_period(y, [d for d in windows(w)[0] if d[:4] == y])
+def since(years):
+    """The window ends on the newest day of the daily map and starts the day after this one. YYYYMMDD less 10000 is a year earlier."""
+    return str(int(json.load(open(SHARED + '/site/data/index.json'))['days'][-1]['d']) - 10000 * years)
 
 def export():
-    src = f'{H.ROOT}/work/history/out'; H.mk(SITE + '/d', SITE + '/z'); rows, ghosts = [], []
+    src = f'{H.ROOT}/work/history/out'; H.mk(SITE + '/d', SITE + '/z'); rows, ghosts, start = [], [], since(2)
     for x in json.load(open(src + '/index.json'))['days']:
-        if not x['zips1']: continue
+        if not x['zips1'] or x['d'] <= start: continue
         if not os.path.exists(f'{src}/d/{x["d"]}.json'):          # only crumbs left around a radar glitch: no storm to show
             if os.path.exists(f'{src}/z/{x["d"]}.json'): os.remove(f'{src}/z/{x["d"]}.json')
             ghosts.append(x['d']); continue
@@ -90,12 +93,21 @@ def export():
         rows.append(x)
     H.dump({'days': rows}, SITE + '/history.json'); H.log(f'history export: {len(rows)} days with 1 in or larger hail', f'left out as glitch crumbs: {ghosts}' if ghosts else '')
 
+def recent():
+    old = since(2); p = SITE + '/history.json'; gone = 0
+    for f in glob.glob(SITE + '/[dz]/*.json'):
+        if os.path.basename(f)[:8] <= old: os.remove(f); gone += 1
+    rows = json.load(open(p))['days']; H.dump({'days': [x for x in rows if x['d'] > old]}, p)
+    H.log(f'two year window after {old}: {gone} older files removed')
+    zips(); picture()
+
 def zips():
     """zip/<first 3 digits>.json = {zip: [[day, hundredths of an inch], ...newest first]}. Unchanged files are left alone."""
-    area = collections.defaultdict(lambda: collections.defaultdict(dict)); n = 0
-    for folder in (f'{H.ROOT}/work/history/out/z', f'{SHARED}/site/data/z'):
+    area = collections.defaultdict(lambda: collections.defaultdict(dict)); n = 0; old = since(2)
+    for folder in dict.fromkeys((f'{SHARED}/site/data/z', f'{SITE}/z')):
         for f in glob.glob(folder + '/*.json'):
             d = os.path.basename(f)[:8]
+            if d <= old: continue
             for z, size, _ in json.load(open(f)): area[z[:3]][z][d] = size; n += 1
     for z in json.load(open(SHARED + '/work/zcta_meta.json'))['zip']:
         if z: area[z[:3]][z]                                    # an empty list says: covered, and no hail. A ZIP that is not there is not covered.
@@ -106,12 +118,37 @@ def zips():
         if not os.path.exists(p) or open(p).read() != body: open(p, 'w').write(body); wrote += 1
     H.log(f'zip history: {n} ZIP hits, {len(area)} areas, {wrote} files changed')
 
+# The frame of the Roofus US map (hailwatcher-site src/lib/usmap.ts): d3 geoAlbers fitted to these points. Keep the two the same.
+FRAME = (640, 404, 10); PX = 2.5; FINE = 2
+LOWER_48 = [(-124.8, 48.4), (-124.4, 40.4), (-117.1, 32.5), (-106.5, 31.7), (-97.2, 25.8), (-81, 25), (-75.5, 35.2), (-69.9, 41.6), (-66.9, 44.8), (-69, 47.5), (-95.2, 49.4)]
+COLOR = ['#ffd23f', '#ff8c1a', '#ff8c1a', '#e5383b', '#e5383b', '#9d4edd', '#9d4edd', '#9d4edd']
+
+def albers(lon, lat):
+    s0, s1 = np.sin(np.radians([29.5, 45.5])); n = (s0 + s1) / 2; c = 1 + s0 * (2 * n - s0)
+    r = np.sqrt(c - 2 * n * np.sin(np.radians(lat))) / n; t = n * np.radians(np.asarray(lon) + 96)
+    return r * np.sin(t), r * np.cos(t)                         # y grows to the south, like the screen
+
+def picture():
+    """year.webp: every hail path of the last 12 months, the largest size on top, see-through where there was none."""
+    t0 = time.time(); start = since(1); top = np.zeros((H.NY, H.NX), np.float32); n = 0
+    for f in {os.path.basename(f): f for r in (f'{H.ROOT}/work/history', f'{SHARED}/work') for f in glob.glob(r + '/proc/*.npz')}.values():
+        if os.path.basename(f)[:8] <= start: continue
+        z = np.load(f); ys, xs = z['ys'].astype(int), z['xs'].astype(int); top[ys, xs] = np.maximum(top[ys, xs], np.maximum(z['vc'], z['vr'])); n += 1
+    w, h, pad = FRAME; fx, fy = albers(*np.array(LOWER_48).T); k = min((w - 2 * pad) / np.ptp(fx), (h - 2 * pad) / np.ptp(fy))
+    ys, xs = np.nonzero(top >= H.TH); x, y = albers(H.LO1 + xs * H.D, H.LA1 - ys * H.D); m = PX * FINE
+    px = np.floor((w / 2 + k * (x - (fx.min() + fx.max()) / 2)) * m).astype(int); py = np.floor((h / 2 + k * (y - (fy.min() + fy.max()) / 2)) * m).astype(int)
+    g = np.zeros((int(h * m), int(w * m)), np.float32); ok = (px >= 0) & (py >= 0) & (px < g.shape[1]) & (py < g.shape[0])
+    np.maximum.at(g, (py[ok], px[ok]), top[ys[ok], xs[ok]]); g = ndimage.maximum_filter(g, size=3)     # thin paths stay visible
+    rgb = np.array([[int(c[i:i + 2], 16) for i in (1, 3, 5)] + [255] for c in COLOR], np.uint8)
+    band = np.digitize(g, H.LEVELS) - 1; img = np.zeros(g.shape + (4,), np.uint8); img[band >= 0] = rgb[np.minimum(band[band >= 0], 7)]
+    tmp = SITE + '/year.tmp'; Image.fromarray(img).resize((int(w * PX), int(h * PX)), Image.LANCZOS).save(tmp, 'WEBP', quality=68, alpha_quality=60, method=5)
+    os.replace(tmp, SITE + '/year.webp'); H.log(f'picture of the last 12 months: {n} days after {start}, {os.path.getsize(SITE + "/year.webp") // 1000} KB, {time.time() - t0:.0f}s')
+
 if __name__ == '__main__':
     c = sys.argv[1] if len(sys.argv) > 1 else ''
     if c == 'keep': keep(int(sys.argv[2]))
     elif c == 'draw': draw(int(sys.argv[2]))
     elif c == 'score': score()
-    elif c == 'year': year(sys.argv[2])
     elif c == 'export': export()
-    elif c == 'zips': zips()
+    elif c == 'recent': recent()
     else: sys.exit(__doc__)
